@@ -3,15 +3,19 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 2 * * *"
+concurrency:
+  group: bot-hosting-keepalive
+  cancel-in-progress: false
 jobs:
   keepalive:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install seleniumbase requests
+      - run: pip install seleniumbase "requests[socks]" pyautogui && seleniumbase install chromedriver
       - run: python app_5accounts_5node.py
         env:
           EMAIL_1: ${{ secrets.EMAIL_1 }}
@@ -31,4 +35,5 @@ jobs:
           NODE_LINK_5: ${{ secrets.NODE_LINK_5 }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          HEADLESS: "true"
+          HEADLESS: "false"
+          PYTHONUTF8: "1"
