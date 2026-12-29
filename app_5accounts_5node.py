@@ -12,7 +12,13 @@ TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
 
 BASE_URL = "https://bot-hosting.net"
 
-# 多账号: ACCOUNTS 环境变量, 每行一个 "邮箱,密码"; 没填则用上面的 EMAIL/PASSWORD 单账号
+# 多账号: 返回 (序号, 邮箱, 密码)。序号必须保留, 这样 EMAIL_3 永远配 NODE_LINK_3,
+# 中间某个账号没填也不会让后面的账号错位去用别人的节点。
+def mask_email(e):
+    if "@" in e:
+        n,d=e.split("@",1); return (n[:2]+"****"+n[-2:] if len(n)>4 else n[:1]+"****")+"@"+d
+    return "****"
+
 def load_accounts():
     raw = os.environ.get("ACCOUNTS", "").strip()
     accounts = []
@@ -27,66 +33,104 @@ def load_accounts():
                 e, pw = line.split(":", 1)
             else:
                 continue
-            accounts.append((e.strip(), pw.strip()))
+            accounts.append((len(accounts) + 1, e.strip(), pw.strip()))
     if not accounts:
         for i in range(1, 6):
             e = os.environ.get(f"EMAIL_{i}", "").strip()
             pw = os.environ.get(f"PASSWORD_{i}", "").strip()
             if e and pw:
-                accounts.append((e, pw))
+                accounts.append((i, e, pw))
+            elif e or pw:
+                print(f"⚠️ 账号{i}的 EMAIL_{i}/PASSWORD_{i} 只填了一个, 跳过这个账号")
     if not accounts and EMAIL and PASSWORD:
-        accounts = [(EMAIL, PASSWORD)]
+        accounts = [(1, EMAIL, PASSWORD)]
     return accounts[:5]
 
 
 # ---------- vmess/vless/trojan/ss 节点链接 -> 本地 socks5 (xray) ----------
 def _ensure_xray():
-    exe = os.path.join(os.getcwd(), "xray")
+    exe = os.path.join(os.getcwd(), "xray.exe" if os.name == "nt" else "xray")
     if os.path.exists(exe):
         return exe
-    url = "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
+    pkg = "Xray-windows-64.zip" if os.name == "nt" else "Xray-linux-64.zip"
+    url = f"https://github.com/XTLS/Xray-core/releases/download/v26.11.9/{pkg}"
     print("⬇️ 下载 xray 内核...")
-    data = requests.get(url, timeout=120).content
+    r = requests.get(url, timeout=120); r.raise_for_status(); data = r.content
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        z.extractall(os.getcwd())
+        member = next((m for m in z.namelist() if os.path.basename(m) in ("xray","xray.exe")), None)
+        if not member: raise RuntimeError("xray 压缩包里没有 xray 程序")
+        with z.open(member) as src, open(exe,"wb") as dst: dst.write(src.read())
     os.chmod(exe, 0o755)
     return exe
 
+def _stream_settings(network, security, sni, host, path, q):
+    network = (network or "tcp").lower()
+    if network == "h2":
+        network = "http"
+    stream = {"network": network}
+    if security in ("tls", "reality"):
+        stream["security"] = security
+        key = "tlsSettings" if security == "tls" else "realitySettings"
+        stream[key] = {"serverName": sni or host or ""}
+        if q.get("fp"):
+            stream[key]["fingerprint"] = q["fp"]
+        if security == "tls" and q.get("alpn"):
+            stream[key]["alpn"] = [a for a in q["alpn"].split(",") if a]
+        if security == "reality":
+            stream[key].update({"publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""),
+                                "spiderX": q.get("spx", "/")})
+            if not stream[key].get("fingerprint"):
+                stream[key]["fingerprint"] = "chrome"
+    if network == "ws":
+        stream["wsSettings"] = {"path": path or "/", "headers": {"Host": host or sni or ""}}
+    elif network == "grpc":
+        stream["grpcSettings"] = {"serviceName": (q.get("serviceName") or path or "").lstrip("/"),
+                                  "multiMode": q.get("mode") == "multi"}
+    elif network == "http":
+        stream["httpSettings"] = {"path": path or "/",
+                                  "host": [h for h in (host or "").split(",") if h]}
+    elif network in ("xhttp", "splithttp"):
+        stream["network"] = "xhttp"
+        stream["xhttpSettings"] = {"path": path or "/", "host": host or sni or "",
+                                   "mode": q.get("mode", "auto")}
+    elif network == "httpupgrade":
+        stream["httpupgradeSettings"] = {"path": path or "/", "host": host or sni or ""}
+    return stream
+
 def _outbound_from_link(link):
-    link = link.strip()
+    # Secret 里粘贴时可能带换行/空格, 链接本身不含空白, 全部去掉
+    link = "".join(link.split())
     if link.startswith("vmess://"):
-        raw = link[8:]
+        raw = link[8:].split("#", 1)[0]
         raw += "=" * (-len(raw) % 4)
         cfg = json.loads(base64.b64decode(raw))
-        stream = {"network": cfg.get("net", "tcp")}
-        if cfg.get("tls") == "tls":
-            stream["security"] = "tls"
-            stream["tlsSettings"] = {"serverName": cfg.get("sni") or cfg.get("host") or cfg.get("add")}
-        if cfg.get("net") == "ws":
-            stream["wsSettings"] = {"path": cfg.get("path", "/"), "headers": {"Host": cfg.get("host", "")}}
+        q = {}
+        stream = _stream_settings(cfg.get("net", "tcp"),
+                                  "tls" if cfg.get("tls") == "tls" else "",
+                                  cfg.get("sni") or cfg.get("host") or cfg.get("add"),
+                                  cfg.get("host", ""), cfg.get("path", "/"), q)
         return {"protocol": "vmess", "settings": {"vnext": [{"address": cfg["add"], "port": int(cfg["port"]),
                 "users": [{"id": cfg["id"], "alterId": int(cfg.get("aid", 0)), "security": cfg.get("scy", "auto")}]}]},
                 "streamSettings": stream}
     u = urllib.parse.urlparse(link)
     q = dict(urllib.parse.parse_qsl(u.query))
-    stream = {"network": q.get("type", "tcp")}
-    if q.get("security") in ("tls", "reality"):
-        stream["security"] = q["security"]
-        key = "tlsSettings" if q["security"] == "tls" else "realitySettings"
-        stream[key] = {"serverName": q.get("sni", u.hostname)}
-        if q["security"] == "reality":
-            stream[key].update({"publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""), "fingerprint": q.get("fp", "chrome")})
-    if stream["network"] == "ws":
-        stream["wsSettings"] = {"path": q.get("path", "/"), "headers": {"Host": q.get("host", "")}}
+    stream = _stream_settings(q.get("type", "tcp"), q.get("security", ""),
+                              q.get("sni") or u.hostname, q.get("host", ""),
+                              q.get("path", "/"), q)
     if u.scheme == "vless":
+        user = {"id": urllib.parse.unquote(u.username or ""),
+                "encryption": q.get("encryption", "none")}
+        if q.get("flow"):
+            user["flow"] = q["flow"]
         return {"protocol": "vless", "settings": {"vnext": [{"address": u.hostname, "port": u.port,
-                "users": [{"id": u.username, "encryption": "none", "flow": q.get("flow", "")}]}]},
-                "streamSettings": stream}
+                "users": [user]}]}, "streamSettings": stream}
     if u.scheme == "trojan":
         if "security" not in stream:
-            stream["security"] = "tls"; stream["tlsSettings"] = {"serverName": q.get("sni", u.hostname)}
+            stream = _stream_settings(q.get("type", "tcp"), "tls",
+                                      q.get("sni") or u.hostname, q.get("host", ""),
+                                      q.get("path", "/"), q)
         return {"protocol": "trojan", "settings": {"servers": [{"address": u.hostname, "port": u.port,
-                "password": urllib.parse.unquote(u.username)}]}, "streamSettings": stream}
+                "password": urllib.parse.unquote(u.username or "")}]}, "streamSettings": stream}
     if u.scheme == "ss":
         userinfo = urllib.parse.unquote(u.username or "")
         if ":" not in userinfo:
@@ -98,7 +142,8 @@ def _outbound_from_link(link):
     raise ValueError(f"不支持的节点链接类型: {link[:12]}")
 
 def start_node_proxy(index, link):
-    """把 NODE_LINK_index 转成本地 socks5, 返回 (proxy_url, 进程)"""
+    """把 NODE_LINK_index 转成本地 socks5, 返回 (proxy_url, 进程)。
+    xray 起不来就直接报错, 不让浏览器对着一个死代理白跑。"""
     port = 10800 + index
     config = {"log": {"loglevel": "warning"},
               "inbounds": [{"port": port, "listen": "127.0.0.1", "protocol": "socks",
@@ -107,15 +152,25 @@ def start_node_proxy(index, link):
     cfg_path = os.path.join(os.getcwd(), f"xray_{index}.json")
     with open(cfg_path, "w") as f:
         json.dump(config, f)
+    log_path = os.path.join(os.getcwd(), f"xray_{index}.log")
+    log = open(log_path, "w+")
     proc = subprocess.Popen([_ensure_xray(), "run", "-c", cfg_path],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(20):
+                            stdout=log, stderr=log)
+    for _ in range(30):
+        if proc.poll() is not None:
+            log.seek(0)
+            tail = log.read().strip().splitlines()[-3:]
+            log.close()
+            raise RuntimeError("xray 启动失败: " + " | ".join(tail)[:300])
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1):
-                break
+                log.close()
+                return f"socks5://127.0.0.1:{port}", proc
         except OSError:
             time.sleep(0.5)
-    return f"socks5://127.0.0.1:{port}", proc
+    proc.terminate()
+    log.close()
+    raise RuntimeError(f"xray 本地端口 {port} 15 秒没起来, 节点链接可能填错")
 
 # 发送tg通知
 def send_telegram_message(message: str):
@@ -369,6 +424,9 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
             clicks += 1
             print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
             click_turnstile(sb)
+            if turnstile_token(sb) or not js(sb, TURNSTILE_EXISTS_JS, False):
+                print(f"✅ {tag}已通过(组件消失或已获取 token)")
+                return True
             next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
@@ -383,7 +441,8 @@ def handle_turnstile(sb) -> bool:
 def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
     if proxy_server:
-        proxies = {"http": proxy_server, "https": proxy_server}
+        p = proxy_server.replace("socks5://", "socks5h://", 1)
+        proxies = {"http": p, "https": p}
     response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=15)
     response.raise_for_status()
     return response.text.strip()
@@ -464,7 +523,8 @@ def run_one(proxy_server=''):
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
         except Exception as e:
-            print(f"⚠️ 获取出口 IP 失败: {e}")
+            print(f"❌ 获取出口 IP 失败, 代理不通, 这个账号判失败: {e}")
+            return False
 
         login_ok = False
 
@@ -493,7 +553,10 @@ def run_one(proxy_server=''):
                             sb.sleep(4)
                         except Exception as e:
                             print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
+                        if not turnstile_token(sb):
+                            print("❌ Turnstile 没通过, 不提交登录")
+                            send_telegram_message(format_notification("❌ 登录失败", error="Turnstile 验证未通过"))
+                            return False
                 else:
                     print("ℹ️ 未检测到 Turnstile")
                 sb.sleep(1)
@@ -518,7 +581,7 @@ def run_one(proxy_server=''):
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
+            return False
 
         # 提取当前到期日期
         sb.sleep(3)
@@ -568,7 +631,7 @@ def run_one(proxy_server=''):
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+                return False
 
             # 处理弹窗中的 Turnstile
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
@@ -589,7 +652,7 @@ def run_one(proxy_server=''):
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过，脚本退出")
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+                return False
 
             # 点击续期按钮
             print("⏳ 等待续期按钮可用并点击...")
@@ -604,6 +667,9 @@ def run_one(proxy_server=''):
             except Exception as e:
                 print(f"续期按钮点击失败: {e}")
 
+            if not modal_button_clicked:
+                print("❌ 续期按钮没点上")
+                return False
             sb.sleep(5)
             sb.refresh()
             print("⏳ 等待新的过期时间...")
@@ -648,6 +714,7 @@ def run_one(proxy_server=''):
                             expiry_date=current_expiry or "（未获取到）"
                         )
                     )
+                    return False
 
         else:
             if countdown_text:
@@ -669,36 +736,59 @@ def run_one(proxy_server=''):
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
+                return False
 
         print("🏁 脚本执行完毕")
+        return True
 
 def main():
     global EMAIL, PASSWORD
     accounts = load_accounts()
     if not accounts:
-        print("ℹ️ 未配置账号(ACCOUNTS 或 EMAIL/PASSWORD),脚本终止。")
+        print("ℹ️ 未配置账号(EMAIL_1..5/PASSWORD_1..5),脚本终止。")
         sys.exit(1)
+    # 只要填了任何一个节点, 就说明打算每个账号走自己的节点:
+    # 某个账号没填节点时跳过它, 绝不直连, 免得几个账号共用 GitHub 出口 IP。
+    node_mode = any(os.environ.get(f"NODE_LINK_{i}", "").strip() for i in range(1, 6))
     print(f"👥 共 {len(accounts)} 个账号,逐个保活")
-    for i, (EMAIL, PASSWORD) in enumerate(accounts, 1):
+    failures = 0
+    if len(accounts) != 5:
+        print(f"❌ 应有 5 个账号, 实际只读到 {len(accounts)} 个, Secrets 没填全")
+        failures += 5 - len(accounts)
+    for pos, (i, EMAIL, PASSWORD) in enumerate(accounts, 1):
         proxy = os.environ.get(f"PROXY_{i}", "").strip()
         node_link = os.environ.get(f"NODE_LINK_{i}", "").strip()
+        if node_mode and not node_link and not proxy:
+            print(f"\n===== [{pos}/{len(accounts)}] 账号{i} 没填 NODE_LINK_{i}, 跳过(不直连) =====")
+            failures += 1
+            continue
         proc = None
         if node_link:
             try:
                 proxy, proc = start_node_proxy(i, node_link)
             except Exception as e:
-                print(f"❌ 节点{i}启动失败: {type(e).__name__}: {str(e)[:150]}")
+                print(f"❌ 节点{i}启动失败, 跳过这个账号: {type(e).__name__}: {str(e)[:300]}")
+                failures += 1
                 continue
-        print(f"\n===== [{i}/{len(accounts)}] {EMAIL} 代理:{proxy or '直连'} =====")
+        print(f"\n===== [{pos}/{len(accounts)}] 账号{i} {mask_email(EMAIL)} 代理:{proxy or '直连'} =====")
         try:
-            run_one(proxy)
+            if run_one(proxy) is False:
+                failures += 1
         except Exception as e:
             print(f"❌ 该账号出错,继续下一个: {type(e).__name__}: {str(e)[:150]}")
+            failures += 1
         finally:
             if proc:
                 proc.terminate()
-        if i < len(accounts):
+                try: proc.wait(timeout=5)
+                except Exception: proc.kill()
+            try: os.remove(os.path.join(os.getcwd(), f"xray_{i}.json"))
+            except OSError: pass
+        if pos < len(accounts):
             time.sleep(random.uniform(5, 15))
+    if failures:
+        print(f"❌ 本次有 {failures} 个账号失败")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
